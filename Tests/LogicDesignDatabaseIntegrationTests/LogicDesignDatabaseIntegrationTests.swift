@@ -6,17 +6,123 @@ import DesignDatabaseRuntime
 import Foundation
 import LogicDesignDatabaseRuntimeAdapter
 import LogicDesignDatabaseSchema
+import LogicEngineRuntime
+import LogicEngineCore
 import LogicIR
+import LogicDesignSerialization
 import PowerIntent
 import Testing
 
 @Suite("LogicDesign database integration")
 struct LogicDesignDatabaseIntegrationTests {
+    @Test(.timeLimit(.minutes(2)))
+    func actualCellReceiptCandidateRoundTripAndCorruptProofRefusal() async throws {
+        let helper = ActualCellDatabaseTestSupport()
+        let root = try helper.temporary()
+        defer { do { try FileManager.default.removeItem(at: root) } catch { Issue.record(error) } }
+        let engine = NativeLogicSynthesisEngine(artifactStore: FileSystemLogicArtifactStore(rootDirectory: root))
+        let result = try await engine.execute(helper.request(root: root))
+        #expect(result.payload.schemaVersion == LogicSynthesisReceipt.currentSchemaVersion)
+        #expect(result.payload.algorithm == LogicSynthesisReceipt.algorithmIdentity)
+        let loader = NativeLogicActualCellDatabaseLoader(loader: engine, limits: helper.limits())
+        let value = LogicDatabaseImport.actualCellArtifacts(.init(receipt: result.receipt))
+        let missing = try await makeHarness()
+        defer {
+            _ = await missing.handle.close()
+            _ = await missing.provider.close()
+        }
+        await #expect(throws: (any Error).self) {
+            try await commit(value, operation: "missing-loader", segment: "missing-loader",
+                base: missing.handle.genesisRevision, handle: missing.handle, evidence: result.receipt.digest)
+        }
+        #expect(await missing.handle.close() == .closed)
+        #expect(await missing.provider.close() == .closed)
+        let containers = LogicSQLiteTestContainerProvider(path: root.appending(path: "actual-cell.sqlite").path)
+        let authorizer = LogicReadTestAuthorizer()
+        let harness = try await makeHarness(actualCellLoader: loader, containerProvider: containers, authorizer: authorizer)
+        defer {
+            _ = await harness.handle.close()
+            _ = await harness.provider.close()
+        }
+        let receipt = try await commit(value, operation: "import-actual-cell", segment: "actual-cell",
+            base: harness.handle.genesisRevision, handle: harness.handle, evidence: result.receipt.digest)
+        let snapshot = try await harness.handle.openSnapshot(at: receipt.candidateRevision)
+        defer { _ = await snapshot.close() }
+        let state = try await LogicDesignDatabaseSnapshotReader().readState(from: snapshot, budget: LogicDatabaseReadBudget())
+        let retained = try #require(state.actualCellArtifacts)
+        #expect(retained.receipt == result.receipt && state.gate == nil && state.rtl == nil)
+        let checked = try await loader.load(retained)
+        #expect(checked.mapped.instanceCount == 8)
+        var incompatible = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(result.payload)) as? [String: Any])
+        incompatible["algorithm"] = "logic.actual-cell.synthesis.v4"
+        let incompatibleReceipt = try helper.input(JSONSerialization.data(withJSONObject: incompatible, options: [.sortedKeys]),
+            name: "incompatible-receipt.json", format: .json, root: root)
+        let incompatibleArtifacts = LogicDatabaseActualCellArtifacts(receipt: incompatibleReceipt)
+        await #expect(throws: (any Error).self) { try await loader.load(incompatibleArtifacts) }
+        await #expect(throws: (any Error).self) {
+            try await commit(.actualCellArtifacts(incompatibleArtifacts), operation: "wrong-algorithm", segment: "wrong-algorithm",
+                base: receipt.candidateRevision, handle: harness.handle, evidence: incompatibleReceipt.digest)
+        }
+        let operationID = try DesignDatabaseOperationID(rawValue: "retain-actual-cell")
+        let claimID = try DesignRevisionRetentionID(rawValue: "exact-actual-cell")
+        let reason = try DesignRevisionRetentionReason(rawValue: "domain-input")
+        let request = DesignRevisionRetentionRequest(operationID: operationID, claimID: claimID,
+            revision: receipt.candidateRevision, reason: reason, evidenceDigest: result.receipt.digest,
+            requestDigest: try DesignRevisionRetentionDigest.retainingRequest(operationID: operationID,
+                claimID: claimID, revision: receipt.candidateRevision, reason: reason,
+                evidenceDigest: result.receipt.digest, using: SHA256ContentDigester()))
+        guard case .applied = try await harness.handle.retain(request) else { throw TestFailure("Retention was not applied.") }
+        #expect(await snapshot.close() == .closed)
+        #expect(await harness.handle.close() == .closed)
+        #expect(await harness.provider.close() == .closed)
+        let reopened = try await makeHarness(actualCellLoader: loader, containerProvider: containers,
+            authorizer: authorizer, openExisting: true)
+        defer {
+            _ = await reopened.handle.close()
+            _ = await reopened.provider.close()
+        }
+        let claim = try #require(await reopened.handle.currentRetentionClaim(claimID: claimID))
+        #expect(claim.state == .active && claim.generation == 1 && claim.revision == receipt.candidateRevision)
+        #expect(claim.ownerSubjectScopeID == reopened.handle.authorizationSubjectScopeID)
+        let exact = try await reopened.handle.openSnapshot(at: claim.revision)
+        defer { _ = await exact.close() }
+        let reread = try await LogicDesignDatabaseSnapshotReader().readState(from: exact, budget: LogicDatabaseReadBudget())
+        #expect(reread == state)
+        #expect(try await loader.load(try #require(reread.actualCellArtifacts)).mapped.instanceCount == 8)
+        try Data("corrupt".utf8).write(to: result.payload.proof.localFileURL(relativeTo: root, outputRoot: nil))
+        await #expect(throws: (any Error).self) { try await loader.load(retained) }
+        await #expect(throws: (any Error).self) {
+            try await commit(value, operation: "corrupt-actual-cell", segment: "corrupt-actual-cell",
+                base: receipt.candidateRevision, handle: reopened.handle, evidence: result.receipt.digest)
+        }
+        #expect(try await reopened.handle.resolve(.named(.main)) == reopened.handle.genesisRevision)
+        #expect(await exact.close() == .closed)
+        await authorizer.setReadAllowed(false)
+        do {
+            _ = try await reopened.handle.openSnapshot(at: claim.revision)
+            Issue.record("Revoked logic read admission opened a new snapshot.")
+        } catch DesignDatabaseError.unauthorized {}
+        #expect(await reopened.handle.close() == .closed)
+        #expect(await reopened.provider.close() == .closed)
+    }
+
     @Test("RTL, gate, and power intent round-trip through exact candidate revisions")
     func exactCandidateRoundTrip() async throws {
-        let harness = try await makeHarness()
+        let root = try ActualCellDatabaseTestSupport().temporary()
+        defer { do { try FileManager.default.removeItem(at: root) } catch { Issue.record(error) } }
+        let containers = LogicSQLiteTestContainerProvider(path: root.appending(path: "logic.sqlite").path)
+        let harness = try await makeHarness(containerProvider: containers)
+        defer {
+            _ = await harness.handle.close()
+            _ = await harness.provider.close()
+        }
         let handle = harness.handle
         let genesis = handle.genesisRevision
+        let absent = try await handle.openSnapshot(at: genesis)
+        #expect(await absent.close() == .closed)
+        await #expect(throws: DesignDatabaseRuntimeReadError.snapshotClosed) {
+            try await LogicDesignDatabaseSnapshotReader().readFacet(.rtl, from: absent, budget: LogicDatabaseReadBudget())
+        }
         let largeRTL = RTLDesign(
             topModuleName: "top",
             modules: [RTLModule(id: "module-top", name: "top")] +
@@ -100,6 +206,7 @@ struct LogicDesignDatabaseIntegrationTests {
         let snapshot = try await handle.openSnapshot(
             at: powerReceipt.candidateRevision
         )
+        defer { _ = await snapshot.close() }
         let state = try await LogicDesignDatabaseSnapshotReader().readState(
             from: snapshot,
             budget: LogicDatabaseReadBudget()
@@ -110,6 +217,53 @@ struct LogicDesignDatabaseIntegrationTests {
         #expect(state.gateSourceRTL == gateSourceRTL)
         #expect(state.powerIntentSourceRTL == powerSourceRTL)
         #expect(state.invalidations.isEmpty)
+        let gateDocument = try LogicDatabaseCanonicalDocument(importValue: .gate(gate, sourceRTL: gateSourceRTL))
+        let reader = LogicDesignDatabaseSnapshotReader()
+        let exactBudget = try LogicDatabaseReadBudget(maximumDocumentByteCount: gateDocument.canonicalData.count)
+        #expect(try await reader.readFacet(.gate, from: snapshot, budget: exactBudget) == .gate(gate, sourceRTL: gateSourceRTL))
+        do {
+            _ = try await reader.readFacet(.gate, from: snapshot,
+                budget: LogicDatabaseReadBudget(maximumDocumentByteCount: gateDocument.canonicalData.count - 1))
+            Issue.record("Gate document exceeded the caller byte limit.")
+        } catch LogicDatabaseReadError.documentByteBudgetExceeded {}
+        let originalPage = try #require(gateDocument.pages.first)
+        #expect(gateDocument.pages.count == 1)
+        var corruptPage = originalPage
+        corruptPage.documentByteCount = UInt64.max
+        try await containers.rewriteLogicPage(corruptPage)
+        do {
+            _ = try await reader.readFacet(.gate, from: snapshot, budget: exactBudget)
+            Issue.record("Unbounded logic metadata reached buffer reservation.")
+        } catch LogicDatabaseReadError.documentByteBudgetExceeded {}
+        corruptPage.documentByteCount = 1
+        try await containers.rewriteLogicPage(corruptPage)
+        do {
+            _ = try await reader.readFacet(.gate, from: snapshot,
+                budget: LogicDatabaseReadBudget(maximumDocumentByteCount: 1))
+            Issue.record("Logic payload exceeded cumulative byte admission.")
+        } catch LogicDatabaseReadError.documentByteBudgetExceeded {}
+        corruptPage = originalPage
+        corruptPage.documentByteCount -= 1
+        try await containers.rewriteLogicPage(corruptPage)
+        do {
+            _ = try await reader.readFacet(.gate, from: snapshot, budget: exactBudget)
+            Issue.record("Logic payload did not match its declared byte count.")
+        } catch LogicDatabaseReadError.byteCountMismatch {}
+        corruptPage = originalPage
+        corruptPage.payload = ByteString(repeating: 0, count: originalPage.payload.count)
+        try await containers.rewriteLogicPage(corruptPage)
+        do {
+            _ = try await reader.readFacet(.gate, from: snapshot, budget: exactBudget)
+            Issue.record("Logic payload corruption passed the exact root.")
+        } catch LogicDatabaseReadError.facetRootMismatch {}
+        corruptPage = originalPage
+        corruptPage.ordinal = 1
+        try await containers.rewriteLogicPage(corruptPage)
+        do {
+            _ = try await reader.readFacet(.gate, from: snapshot, budget: exactBudget)
+            Issue.record("Noncontiguous logic pages were accepted.")
+        } catch LogicDatabaseReadError.nonContiguousPages {}
+        try await containers.rewriteLogicPage(originalPage)
         #expect(state.isSemanticallyCurrent)
         #expect(try await handle.resolve(.named(.main)) == genesis)
 
@@ -578,13 +732,16 @@ struct LogicDesignDatabaseIntegrationTests {
         #expect(await harness.provider.close() == .closed)
     }
 
-    private func makeHarness() async throws -> (
+    private func makeHarness(actualCellLoader: (any LogicActualCellDatabaseLoading)? = nil,
+        containerProvider: any DesignDatabaseRuntimeContainerProviding = LogicDatabaseTestContainerProvider(),
+        authorizer: any DesignDatabaseAuthorizing = LogicDatabaseTestAuthorizer(),
+        openExisting: Bool = false) async throws -> (
         provider: DesignDatabaseRuntimeProvider,
         handle: any DesignDatabaseHandle
     ) {
         let registration = try DesignDatabaseRuntimeRegistrationBuilder().build(
             schemaVersion: Schema.Version(1, 0, 0),
-            contributions: [try LogicDesignDatabaseRuntimeAdapter().contribution()]
+            contributions: [try LogicDesignDatabaseRuntimeAdapter(actualCellLoader: actualCellLoader).contribution()]
         )
         let locator = try DesignDatabaseLocator(
             namespace: "tests",
@@ -607,15 +764,23 @@ struct LogicDesignDatabaseIntegrationTests {
         )
         let provider = DesignDatabaseRuntimeProvider(
             registration: registration,
-            containerProvider: LogicDatabaseTestContainerProvider(),
+            containerProvider: containerProvider,
             authorizationSubjectScopeID: subjectScopeID,
             creationRequestedAuthorization: DesignDatabaseAuthorizationGrantSet([
                 .read,
                 .proposeCandidate,
                 .inspectOwnOperationOutcome,
+                .retain,
             ]),
-            authorizer: LogicDatabaseTestAuthorizer()
+            authorizer: authorizer
         )
+        if openExisting {
+            let handle = try await provider.open(DesignDatabaseOpenRequest(
+                locator: locator, expectedDatabaseID: databaseID,
+                requiredFeatureCapabilities: capabilities,
+                requestedAuthorization: DesignDatabaseAuthorizationGrantSet([.read, .proposeCandidate])))
+            return (provider, handle)
+        }
         let handle = try await provider.create(
             DesignDatabaseCreateRequest(
                 locator: locator,

@@ -1,7 +1,9 @@
 import LogicIR
+import LogicDesignSerialization
 import PowerIntent
 
 public enum LogicDatabaseImport: Sendable, Hashable {
+    case actualCellArtifacts(LogicDatabaseActualCellArtifacts)
     case rtl(RTLDesign)
     case gate(
         GateDesign,
@@ -14,6 +16,8 @@ public enum LogicDatabaseImport: Sendable, Hashable {
 
     public var facet: LogicDatabaseFacet {
         switch self {
+        case .actualCellArtifacts:
+            return .actualCellArtifacts
         case .rtl:
             return .rtl
         case .gate:
@@ -25,7 +29,7 @@ public enum LogicDatabaseImport: Sendable, Hashable {
 
     public var sourceRTLBinding: LogicDatabaseFacetSourceBinding? {
         switch self {
-        case .rtl:
+        case .rtl, .actualCellArtifacts:
             nil
         case .gate(_, let sourceRTL), .powerIntent(_, let sourceRTL):
             sourceRTL

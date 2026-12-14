@@ -15,7 +15,10 @@ public struct LogicDesignDatabaseRuntimeAdapter:
     public let adapterVersion = LogicDesignDatabaseSchema.adapterVersion
     public let supportedFacets: Set<DesignFacetID>
 
-    public init() throws {
+    private let actualCellLoader: (any LogicActualCellDatabaseLoading)?
+
+    public init(actualCellLoader: (any LogicActualCellDatabaseLoading)? = nil) throws {
+        self.actualCellLoader = actualCellLoader
         schemaID = try LogicDesignDatabaseSchema.schemaID
         var facets = Set<DesignFacetID>()
         for facet in LogicDatabaseFacet.allCases {
@@ -103,6 +106,13 @@ public struct LogicDesignDatabaseRuntimeAdapter:
             )
         } catch {
             throw .invalidPayload(reason: String(describing: error))
+        }
+        if case .actualCellArtifacts(let artifacts) = importValue {
+            guard let actualCellLoader else {
+                throw .invalidPayload(reason: "Actual-cell admission requires an injected checked receipt loader")
+            }
+            do { _ = try await actualCellLoader.load(artifacts) }
+            catch { throw .invalidPayload(reason: "Actual-cell proof admission failed: \(error)") }
         }
         if let sourceRTL = importValue.sourceRTLBinding {
             try validateSourceRTLBinding(

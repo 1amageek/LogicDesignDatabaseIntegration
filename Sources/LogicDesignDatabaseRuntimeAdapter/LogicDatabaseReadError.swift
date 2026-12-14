@@ -5,6 +5,7 @@ public enum LogicDatabaseReadError: Error, Sendable, Hashable {
     case unsupportedSnapshotImplementation
     case invalidBudget
     case pageBudgetExceeded(limit: Int)
+    case documentByteBudgetExceeded(limit: Int, requested: UInt64)
     case missingFacetPages(LogicDatabaseFacet)
     case inconsistentPageMetadata(LogicDatabaseFacet)
     case nonContiguousPages(LogicDatabaseFacet)

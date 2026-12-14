@@ -1,6 +1,7 @@
 import CircuiteFoundation
 import Foundation
 import LogicIR
+import LogicDesignSerialization
 import PowerIntent
 
 public enum LogicDatabaseCanonicalCodec {
@@ -12,6 +13,8 @@ public enum LogicDatabaseCanonicalCodec {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         do {
             switch importValue {
+            case .actualCellArtifacts(let artifacts):
+                return try encoder.encode(artifacts)
             case .rtl(let design):
                 return try encoder.encode(design)
             case .gate(let design, let sourceRTL):
@@ -46,6 +49,8 @@ public enum LogicDatabaseCanonicalCodec {
         let value: LogicDatabaseImport
         do {
             switch facet {
+            case .actualCellArtifacts:
+                value = .actualCellArtifacts(try decoder.decode(LogicDatabaseActualCellArtifacts.self, from: data))
             case .rtl:
                 let design = try decoder.decode(RTLDesign.self, from: data)
                 guard design.schemaVersion == RTLDesign.currentSchemaVersion else {
@@ -97,6 +102,8 @@ public enum LogicDatabaseCanonicalCodec {
         _ importValue: LogicDatabaseImport
     ) throws(LogicDatabaseSchemaError) {
         switch importValue {
+        case .actualCellArtifacts(let artifacts):
+            try artifacts.validate()
         case .rtl(let design):
             let result = LogicDesignValidator().validate(design)
             guard result.isValid, !result.hasErrors else {

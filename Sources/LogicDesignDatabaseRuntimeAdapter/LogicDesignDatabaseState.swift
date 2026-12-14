@@ -1,8 +1,10 @@
 import LogicIR
+import LogicDesignSerialization
 import LogicDesignDatabaseSchema
 import PowerIntent
 
 public struct LogicDesignDatabaseState: Sendable, Hashable, Codable {
+    public let actualCellArtifacts: LogicDatabaseActualCellArtifacts?
     public let rtl: RTLDesign?
     public let gate: GateDesign?
     public let powerIntent: PowerIntentDesign?
@@ -16,8 +18,10 @@ public struct LogicDesignDatabaseState: Sendable, Hashable, Codable {
         powerIntent: PowerIntentDesign?,
         gateSourceRTL: LogicDatabaseFacetSourceBinding? = nil,
         powerIntentSourceRTL: LogicDatabaseFacetSourceBinding? = nil,
-        invalidations: [LogicDatabaseFacetInvalidation] = []
+        invalidations: [LogicDatabaseFacetInvalidation] = [],
+        actualCellArtifacts: LogicDatabaseActualCellArtifacts? = nil
     ) {
+        self.actualCellArtifacts = actualCellArtifacts
         self.rtl = rtl
         self.gate = gate
         self.powerIntent = powerIntent

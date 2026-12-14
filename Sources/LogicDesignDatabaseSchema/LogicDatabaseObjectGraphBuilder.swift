@@ -3,6 +3,7 @@ import CircuiteFoundationCrypto
 import DesignDatabaseCore
 import Foundation
 import LogicIR
+import LogicDesignSerialization
 import PowerIntent
 
 public struct LogicDatabaseObjectGraphBuilder: Sendable {
@@ -17,6 +18,8 @@ public struct LogicDatabaseObjectGraphBuilder: Sendable {
             facetRootDigest: facetRootDigest
         )
         switch importValue {
+        case .actualCellArtifacts(let artifacts):
+            try builder.appendActualCellArtifacts(artifacts)
         case .rtl(let design):
             try builder.appendRTL(design)
         case .gate(let design, _):
@@ -60,6 +63,11 @@ private extension LogicDatabaseObjectGraphBuilder {
                     reason: String(describing: error)
                 )
             }
+        }
+
+        mutating func appendActualCellArtifacts(_ artifacts: LogicDatabaseActualCellArtifacts) throws(LogicDatabaseSchemaError) {
+            _ = try appendObject(artifacts, kind: "logic.actual-cell.artifacts", components: ["receipt"],
+                                 parent: rootKey, category: 1, ordinal: 0)
         }
 
         mutating func appendRTL(

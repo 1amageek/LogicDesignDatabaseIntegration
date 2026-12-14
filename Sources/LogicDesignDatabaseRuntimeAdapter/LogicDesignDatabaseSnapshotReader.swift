@@ -7,6 +7,7 @@ import DesignDatabaseRuntime
 import Foundation
 import LogicDesignDatabaseSchema
 import LogicIR
+import LogicDesignSerialization
 import PowerIntent
 
 public struct LogicDesignDatabaseSnapshotReader:
@@ -19,6 +20,9 @@ public struct LogicDesignDatabaseSnapshotReader:
         from snapshot: any DesignReadSnapshot,
         budget: LogicDatabaseReadBudget
     ) async throws -> LogicDesignDatabaseState {
+        let actualValue = try await readFacet(.actualCellArtifacts, from: snapshot, budget: budget)
+        let actual: LogicDatabaseActualCellArtifacts?
+        if case .actualCellArtifacts(let value)? = actualValue { actual = value } else { actual = nil }
         let rtlValue = try await readFacet(.rtl, from: snapshot, budget: budget)
         let gateValue = try await readFacet(.gate, from: snapshot, budget: budget)
         let powerValue = try await readFacet(
@@ -79,7 +83,7 @@ public struct LogicDesignDatabaseSnapshotReader:
             powerIntent: powerIntent,
             gateSourceRTL: gateSourceRTL,
             powerIntentSourceRTL: powerIntentSourceRTL,
-            invalidations: invalidations
+            invalidations: invalidations, actualCellArtifacts: actual
         )
     }
 
@@ -89,17 +93,15 @@ public struct LogicDesignDatabaseSnapshotReader:
         budget: LogicDatabaseReadBudget
     ) async throws -> LogicDatabaseImport? {
         let facetID = try facet.designFacetID
-        guard let expectedRoot = snapshot.facetRoots.first(where: {
-            $0.facetID == facetID
-        })?.digest else {
-            return nil
-        }
         guard let runtimeSnapshot = snapshot as? DesignDatabaseRuntimeSnapshot else {
             throw LogicDatabaseReadError.unsupportedSnapshotImplementation
         }
         return try await runtimeSnapshot.withRuntimeReads(
             maximumReadCount: try budget.runtimeReadCount
         ) { reads in
+            guard let expectedRoot = snapshot.facetRoots.first(where: {
+                $0.facetID == facetID
+            })?.digest else { return nil }
             var partition = DirectoryPath<LogicDatabaseFacetPage>()
             partition.set(
                 LogicDatabaseFacetPage.fields.facetID,
@@ -112,6 +114,7 @@ public struct LogicDesignDatabaseSnapshotReader:
             var pages: [LogicDatabaseFacetPage] = []
             pages.reserveCapacity(min(budget.maximumPageCount, budget.pageFetchLimit))
             var continuation: DatabaseScanContinuation?
+            var payloadByteCount = 0
             repeat {
                 let page = try await reads.scan(
                     LogicDatabaseFacetPage.self,
@@ -119,18 +122,24 @@ public struct LogicDesignDatabaseSnapshotReader:
                     after: continuation,
                     limit: budget.pageFetchLimit
                 )
-                pages.append(contentsOf: page.items)
-                guard pages.count <= budget.maximumPageCount else {
+                guard page.items.count <= budget.maximumPageCount - pages.count else {
                     throw LogicDatabaseReadError.pageBudgetExceeded(
                         limit: budget.maximumPageCount
                     )
                 }
+                for item in page.items {
+                    _ = try budget.documentCapacity(item.documentByteCount)
+                    payloadByteCount = try budget.addingPayloadBytes(item.payload.count, to: payloadByteCount)
+                }
+                pages.append(contentsOf: page.items)
                 continuation = page.continuation
             } while continuation != nil
             return try decode(
                 pages: pages,
                 facet: facet,
-                expectedRoot: expectedRoot
+                expectedRoot: expectedRoot,
+                payloadByteCount: payloadByteCount,
+                budget: budget
             )
         }
     }
@@ -138,7 +147,9 @@ public struct LogicDesignDatabaseSnapshotReader:
     private func decode(
         pages: [LogicDatabaseFacetPage],
         facet: LogicDatabaseFacet,
-        expectedRoot: ContentDigest
+        expectedRoot: ContentDigest,
+        payloadByteCount: Int,
+        budget: LogicDatabaseReadBudget
     ) throws -> LogicDatabaseImport {
         guard let first = pages.first else {
             throw LogicDatabaseReadError.missingFacetPages(facet)
@@ -146,8 +157,9 @@ public struct LogicDesignDatabaseSnapshotReader:
         let ordered = pages.sorted { lhs, rhs in
             lhs.ordinal < rhs.ordinal
         }
-        guard first.pageCount == UInt64(ordered.count),
-            ordered.allSatisfy({ page in
+        guard first.documentDigest == expectedRoot.hexadecimalValue,
+              first.pageCount == UInt64(ordered.count),
+              ordered.allSatisfy({ page in
                 page.facetID == facet.rawValue
                     && page.pageCount == first.pageCount
                     && page.documentByteCount == first.documentByteCount
@@ -160,8 +172,11 @@ public struct LogicDesignDatabaseSnapshotReader:
                 throw LogicDatabaseReadError.nonContiguousPages(facet)
             }
         }
-        guard let capacity = Int(exactly: first.documentByteCount) else {
-            throw LogicDatabaseReadError.inconsistentPageMetadata(facet)
+        let capacity = try budget.documentCapacity(first.documentByteCount)
+        guard payloadByteCount == capacity else {
+            throw LogicDatabaseReadError.byteCountMismatch(
+                expected: first.documentByteCount, actual: UInt64(payloadByteCount)
+            )
         }
         var data = Data()
         data.reserveCapacity(capacity)
