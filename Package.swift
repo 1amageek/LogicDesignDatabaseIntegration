@@ -22,7 +22,7 @@ let package = Package(
         ),
     ],
     dependencies: [
-        .package(url: "https://github.com/1amageek/LogicEngine.git", revision: "6e16272ac963c7e370d3c8311633462b27dc886d"),
+        .package(url: "https://github.com/1amageek/LogicEngine.git", revision: "a72ed2accf3d3a6aac14003d722f3b4424ee1b5e"),
         .package(url: "https://github.com/1amageek/CircuiteFoundation.git", exact: "26.1021.1"),
         .package(url: "https://github.com/1amageek/DesignDatabase.git", revision: "de202c729d1a1eb2d3aa6a3e2bbe1a12913eb058"),
         .package(url: "https://github.com/1amageek/LogicDesign.git", revision: "9fbffcb1dfbf37517dfc05aa0f37f53c6a5e7659"),
